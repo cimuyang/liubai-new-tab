@@ -2,7 +2,9 @@
 
 极简、本地、私密的浏览器新标签页扩展，适用于 Microsoft Edge 和 Chrome。
 
-[Edge 商店安装](https://microsoftedge.microsoft.com/addons/detail/%E7%95%99%E7%99%BD%E6%A0%87%E7%AD%BE%E9%A1%B5/dnagbmdmkdbnogjjbmpmfonkhkdbkejg) · [English](#english)
+![](宣传图.png)
+
+[Edge 商店安装](https://microsoftedge.microsoft.com/addons/detail/%E7%95%99%E7%99%BD%E6%A0%87%E7%AD%BE%E9%A1%B5/dnagbmdmkdbnogjjbmpmfonkhkdbkejg) · [English](#english) · [视频教程](https://www.bilibili.com/video/BV1mNWu6PEvJ/?share_source=copy_web&vd_source=891d3d0cfea22ff4b68d6fe8d1bf8acd)
 
 ## 特点
 
