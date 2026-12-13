@@ -1,0 +1,11 @@
+{
+  "extensionName": {
+    "message": "Liubai New Tab"
+  },
+  "shortName": {
+    "message": "Liubai"
+  },
+  "extensionDescription": {
+    "message": "A minimal, local-first new tab page for Edge and Chrome. Freely arrange clock, search, weather, notes, links, and multi-URL stacks with zero tracking."
+  }
+}
