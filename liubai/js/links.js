@@ -1,11 +1,11 @@
-// 链接网格、多址合集（叠影瓷砖）与分组管理。
-// 链接编辑器按需懒加载；拖拽合并即时切换为 2×2 叠影瓷砖并支持一键撤销。
+// 链接网格、多址合集（叠影瓷砖 + 拆分合集）与分组管理。
+// 首帧 postLayout 精确避让、固定模式 Alt+1~9 视觉顺位、异步图标解码后再无闪替换。
 
 import { state, save, local, saveLocal, isMultiLink, linkUrls, MAX_MULTI_URLS } from './store.js';
-import { h, mount, svg, clamp, hostOf, openUrl, openUrls, copyText, uid, on, emit } from './dom.js';
+import { h, mount, svg, clamp, hostOf, openUrl, openUrls, copyText, uid, on, emit, ensureChromeCss } from './dom.js';
 import { t } from './i18n.js';
 import { menu, confirm, toast, control } from './ui.js';
-import { iconKey, iconNode, refreshIcons } from './icons.js';
+import { iconKey, iconNode, refreshIcons, saveIconSnapshot } from './icons.js';
 import { linkSlots, placeLink, saveSlots } from './link-positions.js';
 import { bindLinkDrag } from './link-drag.js';
 
@@ -104,6 +104,37 @@ function bindTabSort(root, onSort) {
   });
 }
 
+/** 异步图标更新时先解码新图再 180ms 交叉淡入替换 DOM，彻底消除替换瞬间闪白。 */
+function swapIconNode(tileEl, link) {
+  const next = iconNode(link);
+  const imgs = [...next.querySelectorAll('img')];
+  const apply = () => {
+    if (!tileEl.isConnected || tileEl.link !== link) return;
+    const oldBox = tileEl.querySelector('.tile-icon');
+    if (!oldBox) return;
+    if (reduced.matches) { oldBox.replaceWith(next); return; }
+    if (oldBox.parentElement?.classList.contains('tile-icon-wrap')) {
+      next.style.cssText += ';position:absolute;inset:0;z-index:3;opacity:0';
+    } else {
+      next.style.cssText += `;position:absolute;left:${oldBox.offsetLeft}px;top:${oldBox.offsetTop}px;z-index:3;opacity:0`;
+    }
+    oldBox.after(next);
+    const cleanup = () => {
+      next.style.position = '';
+      next.style.inset = '';
+      next.style.left = '';
+      next.style.top = '';
+      next.style.zIndex = '';
+      next.style.opacity = '';
+      if (oldBox.isConnected) oldBox.remove();
+    };
+    const anim = next.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 180, easing: EASE });
+    anim.finished.then(cleanup, cleanup);
+  };
+  if (!imgs.length) { apply(); return; }
+  Promise.all(imgs.map((img) => img.decode().catch(() => {}))).then(apply);
+}
+
 export function createLinks() {
   const el = h('div', { class: 'links' });
   const tabsEl = h('div', { class: 'tabs', role: 'group', 'aria-label': t('链接分组', 'Link groups') });
@@ -111,12 +142,22 @@ export function createLinks() {
   const scrollPositions = new WeakMap();
   let grid;
   let iconTimer;
+  let snapTimer;
   let previewGroup;
   const fixed = () => state.layout.links.arrangement === 'fixed';
 
+  const scheduleSnapshot = () => {
+    clearTimeout(snapTimer);
+    snapTimer = setTimeout(() => {
+      const run = () => saveIconSnapshot(current()?.links || []).catch(() => {});
+      if (window.requestIdleCallback) requestIdleCallback(run, { timeout: 1500 });
+      else run();
+    }, 400);
+  };
+
   const current = () => previewGroup || state.groups[local.active];
   const tabs = () => [...tabsEl.querySelectorAll('.tab')];
-  const changed = () => { save(true); render(); renderTabs(); scheduleIcons(); };
+  const changed = () => { save(true); render(); renderTabs(); scheduleIcons(); scheduleSnapshot(); };
   const setActive = (index) => { local.active = index; saveLocal('active'); };
 
   const allLinks = () => state.groups.flatMap((group) => group.links);
@@ -124,6 +165,7 @@ export function createLinks() {
   const targetPixels = () => (el.querySelector('.tile-icon')?.offsetWidth || 64) * padConfig().scale * devicePixelRatio;
 
   const openEditor = async (link = null, prefill = null) => {
+    ensureChromeCss();
     const mod = await import('./link-editor.js');
     mod.editLink(link, { current, fixed, allLinks, targetPixels, changed, prefill });
   };
@@ -221,7 +263,7 @@ export function createLinks() {
     el.classList.toggle('no-labels', !b.labels);
     el.classList.toggle('solid-icons', b.iconBackground === 'solid');
     for (const a of el.querySelectorAll('.tile')) a.target = state.prefs.newTab && !isMultiLink(a.link) ? '_blank' : '';
-    fit();
+    if (el.style.top) fit();
     el.scrollTop = position.top;
     el.scrollLeft = position.left;
     updateScroll();
@@ -274,11 +316,14 @@ export function createLinks() {
     scheduleIcons();
   }, { passive: true });
   on('icon', (key) => {
+    let touched = false;
     for (const a of el.querySelectorAll('.tile')) {
       if (!a.link.icon && linkUrls(a.link).some((u) => iconKey(u.url) === key)) {
-        a.querySelector('.tile-icon')?.replaceWith(iconNode(a.link));
+        swapIconNode(a, a.link);
+        touched = true;
       }
     }
+    if (touched) scheduleSnapshot();
   });
 
   // ───────── 分组 ─────────
@@ -288,13 +333,13 @@ export function createLinks() {
     const existing = tabs();
     if (existing.length === state.groups.length
       && existing.every((tab, i) => tab.group === state.groups[i] && tab.textContent === tab.group.name && !tab.querySelector('input'))) {
-      syncPill();
+      if (tabsEl.style.top) syncPill();
       return;
     }
     mount(tabsEl, pill,
       state.groups.map((group) => Object.assign(h('button', { class: 'tab', text: group.name }), { group })),
       h('button', { class: 'tab-add', 'aria-label': t('新建分组', 'New group'), onclick: addGroup }, svg('plus')));
-    syncPill();
+    if (tabsEl.style.top) syncPill();
   }
 
   function syncPill() {
@@ -327,6 +372,7 @@ export function createLinks() {
       grid.animate([{ opacity: .85, transform: `translateX(${dir * .45}em)` }, {}], { duration: 170, easing: EASE });
     }
     scheduleIcons();
+    scheduleSnapshot();
     return true;
   }
 
@@ -402,6 +448,37 @@ export function createLinks() {
     });
   }
 
+  function unpackStack(link, group) {
+    if (!isMultiLink(link)) return;
+    const groupId = group.id;
+    const index = group.links.indexOf(link);
+    if (index < 0) return;
+    const snapshot = structuredClone(link);
+    const expanded = link.urls.map((entry) => ({
+      id: uid('l'),
+      name: entry.name || '',
+      url: entry.url,
+    }));
+    if (fixed() || group.links.some((item) => item.slot !== undefined)) saveSlots(group.links);
+    if (link.slot !== undefined) expanded[0].slot = link.slot;
+    group.links.splice(index, 1, ...expanded);
+    if (fixed() || group.links.some((item) => item.slot !== undefined)) saveSlots(group.links);
+    changed();
+    toast(t(`已拆分为 ${expanded.length} 个独立链接`, `Unpacked into ${expanded.length} links`), 5000, {
+      label: t('撤销', 'Undo'),
+      onClick: () => {
+        const target = state.groups.find((g) => g === group || (groupId && g.id === groupId));
+        if (!target) return;
+        const ids = new Set(expanded.map((item) => item.id));
+        const firstIdx = target.links.findIndex((item) => ids.has(item.id));
+        target.links = target.links.filter((item) => !ids.has(item.id));
+        target.links.splice(firstIdx >= 0 ? firstIdx : Math.min(index, target.links.length), 0, snapshot);
+        if (fixed()) saveSlots(target.links);
+        changed();
+      },
+    });
+  }
+
   function showTileMenu(link, group, at) {
     const multi = isMultiLink(link);
     const items = multi
@@ -422,6 +499,7 @@ export function createLinks() {
             toast(ok ? t(`已复制 ${link.urls.length} 个网址`, `Copied ${link.urls.length} URLs`) : t('无法复制', 'Copy failed'));
           },
         },
+        { label: t('拆分合集', 'Unpack stack'), onClick: () => unpackStack(link, group) },
         { label: t('编辑', 'Edit'), onClick: () => openEditor(link) },
         '-',
         { label: t('删除', 'Delete'), danger: true, onClick: () => removeLink(link, group) },
@@ -535,7 +613,6 @@ export function createLinks() {
       const targetIdx = to.links.indexOf(target);
       const prevTarget = structuredClone(target);
       const prevDragged = structuredClone(dragged);
-      // 用新对象替换目标链接，确保 render() 重建叠影瓷砖与 2×2 微拼贴 DOM
       const nextTarget = {
         ...target,
         url: unique[0].url,
@@ -583,7 +660,12 @@ export function createLinks() {
     },
     launchIndex: (index, e) => {
       const group = current();
-      const link = group?.links[index];
+      if (!group?.links?.length) return false;
+      // 固定位置模式下按视觉 slot 顺序映射 Alt + 1~9
+      const ordered = fixed()
+        ? (() => { const slots = linkSlots(group.links); return [...group.links].sort((a, b) => slots.get(a) - slots.get(b)); })()
+        : group.links;
+      const link = ordered[index];
       if (!link) return false;
       const bg = !!(e && (e.ctrlKey || e.metaKey));
       launchLink(link, { newTab: state.prefs.newTab || bg || !!(e && e.shiftKey), active: !bg });
@@ -594,6 +676,7 @@ export function createLinks() {
     loadIcons,
     links: {
       el, title: () => t('链接', 'Links'), anchor: 'top', constrainWidth: true, render,
+      postLayout: fit,
       options: (b, update) => [
         { key: 'arrangement', label: t('排列方式', 'Layout'), options: [['auto', t('自动排列', 'Flow')], ['fixed', t('固定位置', 'Fixed Grid')]] },
         h('button', {
@@ -620,6 +703,7 @@ export function createLinks() {
     },
     tabs: {
       el: tabsEl, title: () => t('分组', 'Groups'), constrainWidth: true, render: renderTabs,
+      postLayout: syncPill,
       options: () => [
         { key: 'surface', label: t('样式', 'Style'), options: [['glass', t('毛玻璃', 'Glass')], ['plain', t('无底纯字', 'Minimal')]] },
         h('button', { class: 'link-btn insp-jump', text: t('分组交互偏好 ›', 'Group prefs ›'), onclick: () => emit('settings', { tab: 'prefs', section: 'general' }) }),

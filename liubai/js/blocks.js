@@ -1,12 +1,10 @@
-// 组件：时间（3 档字体气质）、日期（中英双语实时示例）、搜索（自定义前缀与本地计算）、天气（双行/单行）、自由缩放留白便笺。
-// 编辑布局下仅暴露纯视觉与排版属性，功能偏好统一引导至「设置 → 偏好」并精准定位分区。
+// 组件：时间（腕表级冒号光学居中）、日期、搜索（局部图标更新与合集去重）、天气（按需懒加载）、便笺（首帧精确高度）。
 
 import { state, save, isMultiLink, linkUrls } from './store.js';
 import { h, mount, svg, hostOf, normalizeUrl, openUrl, openUrls, copyText, emit, on } from './dom.js';
 import { isEn, t } from './i18n.js';
 import { control } from './ui.js';
 import { iconKey, iconNode, refreshIcons } from './icons.js';
-import { describe, cityKey, cachedWeather, fetchWeather } from './weather.js';
 import {
   looksLikeUrl, parseShortcut, evaluateMath,
   recentSearches, deleteSearch, runSearch,
@@ -31,7 +29,10 @@ function ticking(id, draw, delay) {
 // ───────── 时间 ─────────
 export function createClock() {
   const ampm = h('small', { class: 'ampm' });
-  const main = h('span');
+  const hh = h('span');
+  const colon = h('span', { class: 'colon', text: ':' });
+  const mm = h('span');
+  const main = h('span', null, hh, colon, mm);
   const sec = h('small');
   const el = h('div', { class: 'clock' }, ampm, main, sec);
 
@@ -39,8 +40,9 @@ export function createClock() {
     const b = state.layout.clock;
     const p = state.prefs;
     const now = new Date();
-    const hours = p.hour24 ? pad(now.getHours()) : now.getHours() % 12 || 12;
-    main.textContent = `${hours}:${pad(now.getMinutes())}`;
+    const hours = p.hour24 ? pad(now.getHours()) : String(now.getHours() % 12 || 12);
+    hh.textContent = hours;
+    mm.textContent = pad(now.getMinutes());
     ampm.textContent = now.getHours() < 12 ? t('上午', 'AM') : t('下午', 'PM');
     ampm.hidden = p.hour24;
     el.classList.toggle('en-ampm', isEn());
@@ -114,10 +116,11 @@ export function createDate() {
 }
 
 // ───────── 搜索 ─────────
-/** 在自己的链接与多址合集（及其子网址）中查找；前缀匹配排在前面。 */
+/** 在自己的链接与多址合集（及其子网址）中查找；去重并限制单合集子项数量，避免淹没主建议。 */
 function matchLinks(query) {
   const q = query.toLowerCase();
   const hits = [];
+  const seenUrls = new Set();
   for (const group of state.groups) {
     for (const link of group.links) {
       const name = (link.name || '').toLowerCase();
@@ -132,11 +135,15 @@ function matchLinks(query) {
             prefix,
           });
         }
+        let subCount = 0;
         for (const sub of link.urls) {
+          if (subCount >= 2 || seenUrls.has(sub.url)) continue;
           const subName = (sub.name || '').toLowerCase();
           const host = hostOf(sub.url);
           const subPrefix = subName.startsWith(q) || host.startsWith(q);
           if (subName.includes(q) || host.includes(q)) {
+            seenUrls.add(sub.url);
+            subCount++;
             hits.push({
               link: { url: sub.url, name: sub.name || host },
               multi: false,
@@ -147,9 +154,11 @@ function matchLinks(query) {
           }
         }
       } else {
+        if (seenUrls.has(link.url)) continue;
         const host = hostOf(link.url);
         const prefix = name.startsWith(q) || host.startsWith(q);
         if (name.includes(q) || host.includes(q)) {
+          seenUrls.add(link.url);
           hits.push({
             link,
             multi: false,
@@ -308,8 +317,14 @@ export function createSearch() {
   input.addEventListener('input', suggest);
   input.addEventListener('focus', suggest);
   input.addEventListener('blur', dismiss);
+  // 局部替换对应行的图标，绝不整表重绘导致闪动
   on('icon', (key) => {
-    if (!list.hidden && rows.some((row) => row.link && !row.link.icon && linkUrls(row.link).some((u) => iconKey(u.url) === key))) draw();
+    if (list.hidden) return;
+    rows.forEach((row, i) => {
+      if (row.link && !row.link.icon && linkUrls(row.link).some((u) => iconKey(u.url) === key)) {
+        list.children[i]?.querySelector('.sg-icon')?.replaceWith(iconNode(row.link, 'sg-icon'));
+      }
+    });
   });
   input.addEventListener('keydown', (e) => {
     if (e.isComposing) return;
@@ -362,15 +377,18 @@ export function createSearch() {
   };
 }
 
-// ───────── 天气 ─────────
+// ───────── 天气（默认关闭，仅开启时按需加载 weather.js） ─────────
 const weatherUrl = () => (isEn() ? 'https://www.msn.com/en-us/weather/forecast/' : 'https://www.msn.com/zh-cn/weather/forecast/');
-const cityLabel = (city) => (city ? (isEn() ? (city.en || city.name) : city.name) : '');
+let weatherMod = null;
+let citiesMod = null;
 
 export function createWeather() {
   const el = h('a', { class: 'weather', href: weatherUrl(), rel: 'noreferrer' });
   const temp = (celsius) => `${Math.round(state.prefs.weatherUnit === 'F' ? celsius * 9 / 5 + 32 : celsius)}°`;
   const message = (text) => mount(el, h('span', { class: 'wx-note', text }));
+  const cityLabel = (city) => (city ? (isEn() ? (city.en || citiesMod?.cityDisplayName(city) || city.name) : city.name) : '');
   let pollTimer = 0;
+  let renderSeq = 0;
 
   function syncTimer() {
     clearInterval(pollTimer);
@@ -380,7 +398,7 @@ export function createWeather() {
     }
   }
 
-  function show(data) {
+  function show(data, describe) {
     const b = state.layout.weather;
     const city = state.prefs.weatherCity;
     if (!city) return;
@@ -400,7 +418,8 @@ export function createWeather() {
       h('div', { class: 'wx-sub', text: `${label} · ${text}${b.range ? `  ${temp(data.low)} / ${temp(data.high)}` : ''}` }));
   }
 
-  function render() {
+  async function render() {
+    const seq = ++renderSeq;
     const b = state.layout.weather;
     const city = state.prefs.weatherCity;
     el.classList.toggle('compact', !!b.compact);
@@ -416,15 +435,23 @@ export function createWeather() {
     syncTimer();
     if (!b.visible) return;
     if (!city) { message(t('选择城市', 'Choose city')); return; }
-    const key = cityKey(city);
-    const cached = cachedWeather(city);
-    if (cached) show(cached); else message(cityLabel(city));
-    fetchWeather(city)
+
+    if (isEn() && !city.en && !citiesMod) {
+      citiesMod = await import('./cities.js').catch(() => null);
+      if (seq !== renderSeq || !state.layout.weather.visible) return;
+    }
+    const wx = weatherMod ||= await import('./weather.js');
+    if (seq !== renderSeq || !state.layout.weather.visible) return;
+
+    const key = wx.cityKey(city);
+    const cached = wx.cachedWeather(city);
+    if (cached) show(cached, wx.describe); else message(cityLabel(city));
+    wx.fetchWeather(city)
       .then((data) => {
-        if (state.layout.weather.visible && cityKey(state.prefs.weatherCity) === key && data !== cached) show(data);
+        if (state.layout.weather.visible && wx.cityKey(state.prefs.weatherCity) === key && data !== cached) show(data, wx.describe);
       })
       .catch(() => {
-        if (!cached && state.layout.weather.visible && cityKey(state.prefs.weatherCity) === key) {
+        if (!cached && state.layout.weather.visible && wx.cityKey(state.prefs.weatherCity) === key) {
           message(`${cityLabel(city)} · ${t('暂时无法获取天气', 'Weather unavailable')}`);
         }
       });
@@ -458,7 +485,7 @@ export function createWeather() {
   };
 }
 
-// ───────── 留白便笺（8 控制点自由缩放，默认高度自适应、手动拖高切固定高度） ─────────
+// ───────── 留白便笺（8 控制点自由缩放，postLayout 同帧精确自适应高度） ─────────
 export function createNote() {
   const area = h('textarea', {
     class: 'note-input',
@@ -481,6 +508,7 @@ export function createNote() {
   const el = h('div', { class: 'note-block' }, area, copyBtn);
 
   function autoHeight() {
+    if (!state.layout.note.visible) return;
     if (state.layout.note.height > 0) {
       area.style.removeProperty('height');
       return;
@@ -519,13 +547,14 @@ export function createNote() {
       area.value = state.note || '';
     }
     el.classList.toggle('is-empty', !area.value.trim());
-    requestAnimationFrame(autoHeight);
+    if (el.style.top) autoHeight();
   }
 
   return {
     el, title: () => t('便笺', 'Note'), anchor: 'top', constrainWidth: true,
-    boxResize: { minW: 14, maxW: 48, minH: 3, maxH: 28 },
+    boxResize: { minW: 14, maxW: 48, minH: 2.2, maxH: 28 },
     render,
+    postLayout: autoHeight,
     options: (block, update) => [
       { key: 'surface', label: t('样式', 'Style'), options: [['ink', t('无框文字', 'Frameless')], ['glass', t('磨砂卡片', 'Glass')]] },
       { key: 'align', label: t('对齐', 'Align'), options: [['left', t('左', 'Left')], ['center', t('中', 'Center')], ['right', t('右', 'Right')]] },

@@ -1,7 +1,7 @@
 // 搜索引擎逻辑、自定义快捷前缀、纯本地数学计算与本机搜索历史。
 
 import { state, initialSearchStore } from './store.js';
-import { openUrl, searchWeb, emit } from './dom.js';
+import { openUrl, searchWeb, emit, locked, validHttpsTemplate } from './dom.js';
 import { isEn, t } from './i18n.js';
 
 const KEY = 'liubai-search';
@@ -116,14 +116,9 @@ export function evaluateMath(raw) {
   return String(Math.abs(res) < 1e12 ? Number(res.toPrecision(12)) : res);
 }
 
-export function validSearchTemplate(value) {
-  try {
-    const u = new URL(value.replaceAll('{query}', 'test'));
-    return value.includes('{query}') && u.protocol === 'https:' && !u.username && !u.password;
-  } catch { return false; }
-}
+export const validSearchTemplate = validHttpsTemplate;
 
-const lock = (fn) => (navigator.locks ? navigator.locks.request(KEY, fn) : fn());
+const lock = (fn) => locked(KEY, fn);
 const sanitize = (v) => ({
   enabled: v?.enabled === true,
   history: Array.isArray(v?.history) ? v.history.filter((x) => typeof x === 'string' && x.length <= 2048).slice(0, 30) : [],

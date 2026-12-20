@@ -1,26 +1,27 @@
-// 界面基础件：菜单、对话框、提示、表单控件。
+// 界面基础件：菜单、对话框、提示、表单控件（按需注入 chrome.css，优雅退场过渡）。
 
-import { h, svg, clamp } from './dom.js';
+import { h, svg, clamp, ensureChromeCss } from './dom.js';
 import { t } from './i18n.js';
 
 const layer = document.getElementById('layer');
+const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 
 // ───────── 菜单 ─────────
 let dismissMenu = null;
-export function closeMenu() { dismissMenu?.(); }
+export function closeMenu(instant = false) { dismissMenu?.(instant); }
 
 /**
  * 弹出菜单。
  * @param items 菜单项数组，或返回数组的函数（每次重绘时重新求值）。
- *   项：'-' 分隔线 | { label, meta, icon, onClick, checked, danger, keep, items }
- *   keep：点击后不关闭（用于开关）；items：子菜单。
  * @param at {x, y} 坐标，或作为锚点的元素。
  */
 export function menu(items, at) {
-  closeMenu();
+  ensureChromeCss();
+  closeMenu(true);
   const el = h('div', { class: 'menu panel', role: 'menu' });
   const previous = document.activeElement;
   const path = []; // 进入的子菜单层级
+  let closed = false;
 
   const draw = (focusIndex = 0) => {
     let list = typeof items === 'function' ? items() : items;
@@ -108,13 +109,17 @@ export function menu(items, at) {
       : (index + (e.key === 'ArrowDown' ? 1 : -1) + btns.length) % btns.length;
     btns[next]?.focus();
   };
-  function close() {
-    el.remove();
+  function close(instant = false) {
+    if (closed) return;
+    closed = true;
     removeEventListener('pointerdown', onDown, true);
     removeEventListener('keydown', onKey, true);
     removeEventListener('blur', close);
     removeEventListener('resize', close);
     if (dismissMenu === close) dismissMenu = null;
+    if (instant || reduced.matches) { el.remove(); return; }
+    el.classList.add('closing');
+    setTimeout(() => el.remove(), 115);
   }
   dismissMenu = close;
 
@@ -130,21 +135,25 @@ export function menu(items, at) {
 const dialogs = [];
 let dialogId = 0;
 /**
- * @param opts { title, note, body: Node[], actions: [{ label, primary, danger, onClick(close) }], onClose }
- *   没有 onClick 的按钮仅关闭对话框；按回车触发 primary 按钮。
+ * @param opts { title, note, body: Node[], actions: [{ label, primary, danger, onClick(close) }], onClose, focusTarget }
  */
-export function sheet({ title, note, body = [], actions = [], onClose }) {
-  closeMenu();
+export function sheet({ title, note, body = [], actions = [], onClose, focusTarget = null }) {
+  ensureChromeCss();
+  closeMenu(true);
   const previous = document.activeElement;
   let closed = false;
   const close = () => {
     if (closed) return;
     closed = true;
-    scrim.remove();
     const pos = dialogs.indexOf(scrim);
     if (pos >= 0) dialogs.splice(pos, 1);
     removeEventListener('keydown', onKey, true);
     onClose?.();
+    if (reduced.matches) scrim.remove();
+    else {
+      scrim.classList.add('closing');
+      setTimeout(() => scrim.remove(), 125);
+    }
     if (previous?.isConnected && (!dialogs.length || dialogs.at(-1).contains(previous))) previous.focus({ preventScroll: true });
     else if (dialogs.length) dialogs.at(-1).querySelector('.sheet')?.focus({ preventScroll: true });
   };
@@ -186,7 +195,9 @@ export function sheet({ title, note, body = [], actions = [], onClose }) {
   addEventListener('keydown', onKey, true);
   dialogs.push(scrim);
   layer.append(scrim);
-  (box.querySelector('input.input') || primary || buttons[0] || box).focus();
+  const target = (typeof focusTarget === 'function' ? focusTarget() : focusTarget)
+    || box.querySelector('input.input:not([hidden])') || primary || buttons[0] || box;
+  target.focus({ preventScroll: true });
   return { close, primary };
 }
 
@@ -203,6 +214,7 @@ export function prompt({ title, value = '', label = t('确定', 'OK'), onSubmit 
   sheet({
     title,
     body: [input],
+    focusTarget: input,
     actions: [{ label: t('取消', 'Cancel') }, { label, primary: true, onClick: (close) => { const v = input.value.trim(); if (v) { close(); onSubmit(v); } } }],
   });
   input.select();
@@ -214,6 +226,7 @@ let toastTimer = 0;
 
 /** @param action 可选的操作按钮 { label, onClick }，例如「撤销」 */
 export function toast(text, ms = 2600, action = null) {
+  ensureChromeCss();
   clearTimeout(toastTimer);
   toastEl?.remove();
   const el = toastEl = h('div', { class: 'toast panel', role: 'status', 'aria-live': 'polite' },
@@ -225,7 +238,7 @@ export function toast(text, ms = 2600, action = null) {
     }));
   const dismiss = () => {
     el.classList.add('out');
-    setTimeout(() => { el.remove(); if (toastEl === el) toastEl = null; }, 320);
+    setTimeout(() => { el.remove(); if (toastEl === el) toastEl = null; }, 260);
   };
   const arm = (delay = ms) => { clearTimeout(toastTimer); toastTimer = setTimeout(dismiss, delay); };
   el.addEventListener('pointerenter', () => clearTimeout(toastTimer));
@@ -242,7 +255,6 @@ export const field = (label, input) => h('label', { class: 'field' }, h('span', 
 /**
  * 绑定到 obj[key] 的控件，按参数自动选择形态：
  * 有 options 是分段选择，有 max 是滑块，否则是开关。
- * @param change(final) 值改变后回调；拖动滑块的过程中 final 为 false。
  */
 export function control(obj, { key, label, options, min, max, step = 1, format = String }, change) {
   const name = label && h('span', { class: 'row-label', text: label });

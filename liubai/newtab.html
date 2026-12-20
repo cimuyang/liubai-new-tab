@@ -5,12 +5,13 @@
 <title>新标签页</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="icons/icon-32.png">
-<link rel="preload" href="fonts/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="css/app.css">
 <script src="js/boot.js"></script>
+<link rel="preload" href="fonts/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="css/chrome.css" as="style">
+<link rel="stylesheet" href="css/stage.css">
 </head>
 <body>
-<div id="wall"><div id="wall-preview"></div><div id="wall-img"></div></div>
+<div id="wall"><div id="wall-preview"></div><img id="wall-img" alt="" decoding="async"></div>
 <main id="stage"></main>
 <div id="layer"></div>
 <script type="module" src="js/app.js"></script>

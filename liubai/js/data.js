@@ -1,12 +1,12 @@
 // 导入与导出：收藏夹导入、备份与恢复（含 v1 旧格式兼容）。全部在本地完成。
 
 import { DATA_VERSION, state, save, local, normalize, replaceState } from './store.js';
-import { h, svg, normalizeUrl, hostOf, pickFile, emit, today, uid } from './dom.js';
+import { h, svg, countLinks, normalizeUrl, hostOf, pickFile, emit, today, uid } from './dom.js';
 import { t } from './i18n.js';
 import { sheet, confirm, toast, control } from './ui.js';
 import { saveSlots } from './link-positions.js';
 
-export const countLinks = (data) => (data?.groups || []).reduce((n, g) => n + (g?.links?.length || 0), 0);
+export { countLinks };
 
 /** 兼容 v1 备份格式（已从首屏 store.js 剥离，仅在导入旧备份文件时按需执行）。 */
 function fromV1Backup(old) {

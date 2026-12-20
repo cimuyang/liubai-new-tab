@@ -1,8 +1,7 @@
-// 布局系统：每个组件是一个可自由摆放的块；通用 8 点 boxResize 同时驱动搜索框与便笺。
-// 位置以窗口比例保存（窗口变化时自动适应），批量读/写避免强制回流。
+// 布局系统：首帧按「可见性与缩放 → 内容渲染 → 批量定位 → postLayout」严格时序执行，彻底消除次帧高度与位置跳动。
 
 import { state, save, local, saveLocal, defaultLayout } from './store.js';
-import { h, mount, svg, clamp, on, emit, track } from './dom.js';
+import { h, mount, svg, clamp, on, emit, track, ensureChromeCss } from './dom.js';
 import { t } from './i18n.js';
 import { menu, closeMenu, control, prompt, toast } from './ui.js';
 import { scheduleInk } from './wallpaper.js';
@@ -11,7 +10,7 @@ const root = document.documentElement;
 const stage = document.getElementById('stage');
 const layer = document.getElementById('layer');
 const SNAP = 6;
-const defs = {}; // id → { el, title, anchor, constrainWidth, boxResize, render, options }
+const defs = {}; // id → { el, title, anchor, constrainWidth, boxResize, render, postLayout, options }
 const ids = () => Object.keys(defs);
 const titleOf = (def) => (typeof def.title === 'function' ? def.title() : def.title);
 const rectOf = (id) => defs[id].el.getBoundingClientRect();
@@ -25,7 +24,7 @@ let ui = null;
 
 export const isEditing = () => editing;
 
-/** 注册组件。def: { el, title, anchor?: 'top', constrainWidth?: boolean, boxResize?: {minW,maxW,minH,maxH}, render(), options(block, update) } */
+/** 注册组件。def: { el, title, anchor?: 'top', constrainWidth?: boolean, boxResize?: {minW,maxW,minH,maxH}, render(), postLayout?(), options(block, update) } */
 export function register(id, def) {
   defs[id] = def;
   def.el.classList.add('block');
@@ -56,11 +55,14 @@ function place(id) {
   const block = state.layout[id];
   el.hidden = !block.visible;
   el.style.setProperty('--s', block.scale);
-  if (block.visible) position(id);
+  if (block.visible) {
+    position(id);
+    defs[id].postLayout?.();
+  }
 }
 
-/** 批量读写：先写入可见性与缩放，再统一读矩形，最后统一写坐标，消除连续强制回流。 */
-function placeAll() {
+/** 批量读写：统一写入可见性与缩放 → 统一读矩形 → 统一写坐标 → postLayout 一次精确避让。 */
+function placeAll(debouncedInk = false) {
   const visible = [];
   for (const id of ids()) {
     const { el } = defs[id];
@@ -71,8 +73,9 @@ function placeAll() {
   }
   const rects = visible.map((id) => [id, defs[id].el.getBoundingClientRect()]);
   for (const [id, rect] of rects) applyCoords(id, rect);
+  for (const id of visible) defs[id].postLayout?.();
   frame();
-  scheduleInk();
+  scheduleInk(debouncedInk);
 }
 
 const sizer = new ResizeObserver((entries) => {
@@ -85,9 +88,9 @@ const sizer = new ResizeObserver((entries) => {
 
 const syncPixel = () => root.style.setProperty('--dpx', `${1 / devicePixelRatio}px`);
 syncPixel();
-addEventListener('resize', () => { syncPixel(); placeAll(); });
-on('tone', scheduleInk);
-on('layout', scheduleInk);
+addEventListener('resize', () => { syncPixel(); placeAll(true); });
+on('tone', () => scheduleInk(false));
+on('layout', () => scheduleInk(false));
 
 // 编辑模式下，组件只能被选中和拖动：拦下点击、右键和键盘焦点
 for (const type of ['click', 'auxclick', 'dblclick', 'contextmenu']) {
@@ -95,10 +98,15 @@ for (const type of ['click', 'auxclick', 'dblclick', 'contextmenu']) {
 }
 stage.addEventListener('focusin', (e) => { if (editing) e.target.blur(); });
 
-/** 按当前状态重绘全部组件（批量读写无回流抖动）。 */
+/** 按当前状态重绘全部组件（首帧即 100% 精确位置与避让高度，零次帧跳变）。 */
 export function renderAll() {
+  for (const id of ids()) {
+    const block = state.layout[id];
+    defs[id].el.hidden = !block.visible;
+    defs[id].el.style.setProperty('--s', block.scale);
+  }
   for (const id of ids()) defs[id].render();
-  placeAll();
+  placeAll(false);
   if (!editing) return;
   if (selected && !state.layout[selected].visible) selected = null;
   inspect();
@@ -142,6 +150,7 @@ export function applyLayout(next) {
 
 // ───────── 进入 / 退出 ─────────
 export function enterEdit(selectId) {
+  ensureChromeCss();
   if (!editing) {
     editing = true;
     root.classList.remove('focus-mode');
@@ -319,13 +328,13 @@ function dock() {
 }
 
 /** 让选中框贴合选中的组件。 */
-function frame() {
+function frame(cachedRect = null) {
   if (!ui) return;
   ui.sel.hidden = !selected;
   if (!selected) return;
   ui.sel.dataset.kind = selected;
   ui.sel.dataset.resizable = defs[selected].boxResize ? 'box' : 'scale';
-  const r = rectOf(selected);
+  const r = cachedRect || rectOf(selected);
   const pad = 10;
   Object.assign(ui.sel.style, {
     left: `${r.left - pad}px`, top: `${r.top - pad}px`,
@@ -452,6 +461,7 @@ function startScale(e) {
   const handle = [...ui.sel.children].indexOf(e.target);
   const unit = parseFloat(getComputedStyle(def.el).fontSize);
   const box = def.boxResize;
+  const minH = box ? Math.min(box.minH, Math.max(1.8, Math.round((r.height / unit) * 100) / 100)) : 0;
   const editor = ui;
   let moved = false;
 
@@ -473,16 +483,16 @@ function startScale(e) {
       }
       if (handle < 4 || handle >= 6) {
         const maximum = Math.min(box.maxH * unit, top ? r.bottom - 8 : innerHeight - 8 - r.top);
-        const h = clamp(r.height + (top ? -dy : dy), Math.min(box.minH * unit, maximum), maximum);
-        block.height = Math.round(clamp(h / unit, box.minH, box.maxH) * 100) / 100;
+        const h = clamp(r.height + (top ? -dy : dy), Math.min(minH * unit, maximum), maximum);
+        block.height = Math.round(clamp(h / unit, minH, box.maxH) * 100) / 100;
         block.y = def.anchor === 'top'
           ? clamp((top ? r.bottom - h : r.top) / innerHeight, 0, 1)
           : clamp((top ? r.bottom - h / 2 : r.top + h / 2) / innerHeight, 0, 1);
       }
       def.render();
       place(id);
-      frame();
       const now = rectOf(id);
+      frame(now);
       ui.sel.dataset.size = `${Math.round(now.width)} × ${Math.round(now.height)}`;
       return;
     }
@@ -502,7 +512,7 @@ function startScale(e) {
 }
 
 function onKey(e) {
-  if (e.isComposing || e.target.closest?.('input, textarea, select, [contenteditable], .scrim, .menu')) return;
+  if (e.isComposing || e.target.closest?.('input, textarea, select, [contenteditable], .scrim:not(.closing), .menu:not(.closing)')) return;
   const mod = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
   if (mod && (key === 'z' || key === 'y')) { e.preventDefault(); travel(key === 'y' || e.shiftKey ? 1 : -1); return; }

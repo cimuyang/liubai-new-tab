@@ -303,24 +303,41 @@ export function editLink(link, { current, fixed, allLinks, targetPixels, changed
   function colorDots() {
     const customInput = h('input', {
       type: 'color', value: colors.iconBg || '#3c647e', 'aria-label': t('自定义底色', 'Custom background color'),
-      oninput: (e) => { colors.iconBg = e.target.value; drawOptions(); },
     });
     const resetBtn = h('button', {
       class: 'link-btn', text: t('自动', 'Auto'), hidden: !colors.iconBg,
-      onclick: () => { colors.iconBg = ''; drawOptions(); },
+    });
+    const dotButtons = PRESET_COLORS.map((hex) => h('button', {
+      class: `color-dot${colors.iconBg === hex ? ' on' : ''}`,
+      style: `background:${hex}`,
+      title: hex,
+      'aria-label': `${t('底色', 'Color')} ${hex}`,
+      onclick: () => {
+        colors.iconBg = colors.iconBg === hex ? '' : hex;
+        syncDots();
+        draw();
+      },
+    }));
+    const syncDots = () => {
+      dotButtons.forEach((btn, i) => btn.classList.toggle('on', colors.iconBg === PRESET_COLORS[i]));
+      resetBtn.hidden = !colors.iconBg;
+      if (colors.iconBg) customInput.value = colors.iconBg;
+    };
+    customInput.addEventListener('input', (e) => {
+      colors.iconBg = e.target.value;
+      dotButtons.forEach((btn) => btn.classList.remove('on'));
+      resetBtn.hidden = false;
+      draw();
+    });
+    resetBtn.addEventListener('click', () => {
+      colors.iconBg = '';
+      customInput.value = '#3c647e';
+      syncDots();
+      draw();
     });
     return h('div', { class: 'row' },
       h('span', { class: 'row-label', text: t('底色', 'Fill') }),
-      h('div', { class: 'color-dots' },
-        PRESET_COLORS.map((hex) => h('button', {
-          class: `color-dot${colors.iconBg === hex ? ' on' : ''}`,
-          style: `background:${hex}`,
-          title: hex,
-          'aria-label': `${t('底色', 'Color')} ${hex}`,
-          onclick: () => { colors.iconBg = colors.iconBg === hex ? '' : hex; drawOptions(); },
-        })),
-        customInput,
-        resetBtn));
+      h('div', { class: 'color-dots' }, dotButtons, customInput, resetBtn));
   }
 
   function drawOptions() {

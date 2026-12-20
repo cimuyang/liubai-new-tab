@@ -39,6 +39,8 @@ export function openSettings(initialTab = 'appearance', initialSection = null) {
   const thumbnails = new Set();
   let gallery = null;
 
+  let initialFocusEl = null;
+
   const body = h('div', { class: 'stack' });
   const nav = h('div', { class: 'seg settings-tabs', role: 'tablist', 'aria-label': t('设置分类', 'Settings sections') });
 
@@ -71,7 +73,6 @@ export function openSettings(initialTab = 'appearance', initialSection = null) {
     const percent = (v) => `${Math.round(v * 100)}%`;
     const pin = () => { wallpaperRev++; bumpBingSelection(); if (a.bing === 'daily') a.bing = 'manual'; };
     const apply = (final = true) => { applyAppearance(false, { fast: !final }); if (final) save(); };
-    const choose = (id) => { pin(); a.wallpaper = id; apply(true); keepScroll(renderAppearance); };
 
     async function pickWallpaper(slot = 'image') {
       const picked = await pickFile('image/*');
@@ -174,24 +175,87 @@ export function openSettings(initialTab = 'appearance', initialSection = null) {
       oninput: (e) => { a.inkColor = e.target.value; apply(false); },
       onchange: (e) => { a.inkColor = e.target.value; apply(true); },
     });
+    const customColorRow = h('label', { class: 'row icon-color', hidden: a.ink !== 'custom' },
+      h('span', { class: 'row-label', text: t('自定义色', 'Color') }), colorInput);
+
+    const dimRow = control(a, { key: 'dim', label: t('暗化', 'Dim'), min: 0, max: .7, step: .01, format: percent }, apply);
+    const blurRow = control(a, { key: 'blur', label: t('模糊', 'Blur'), min: 0, max: 40 }, apply);
+    const creditNote = h('p', { class: 'note' });
+    dimRow.hidden = !image;
+    blurRow.hidden = !image;
+    creditNote.textContent = photo?.credit || '';
+    creditNote.hidden = !(image && photo?.credit);
+
+    const presetButtons = new Map();
+    let mainImgSwatch = null;
+    let darkImgSwatch = null;
+
+    const syncWallpaperControls = () => {
+      const imgOn = usesImage();
+      const curPhoto = activeImage();
+      for (const [id, btn] of presetButtons) {
+        btn.classList.toggle('on', !imgOn && document.documentElement.dataset.wall === id);
+      }
+      mainImgSwatch?.classList.toggle('on', imgOn && curPhoto === local.image);
+      darkImgSwatch?.classList.toggle('on', imgOn && curPhoto === local.imageDark);
+      dimRow.hidden = !imgOn;
+      blurRow.hidden = !imgOn;
+      creditNote.textContent = curPhoto?.credit || '';
+      creditNote.hidden = !(imgOn && curPhoto?.credit);
+    };
+
+    const choose = (id) => {
+      pin();
+      a.wallpaper = id;
+      apply(true);
+      syncWallpaperControls();
+    };
+
+    const presetNodes = getPresets().map(([id, name]) => {
+      const btn = swatch(name, !image && document.documentElement.dataset.wall === id, { dataset: { wall: id } }, () => choose(id));
+      presetButtons.set(id, btn);
+      return btn;
+    });
+    if (local.image) {
+      mainImgSwatch = swatch(
+        local.image.credit ? t('必应壁纸', 'Bing wallpaper') : t('浅色 / 主壁纸', 'Light / Main wallpaper'),
+        image && photo === local.image,
+        { style: `background-image: url("${local.image.preview}")` },
+        () => choose('image'),
+      );
+    }
+    if (showDarkPair) {
+      darkImgSwatch = swatch(
+        local.imageDark ? t('深色模式壁纸（点击更换）', 'Dark wallpaper (click to change)') : t('为深色模式配图', 'Add dark mode wallpaper'),
+        image && photo === local.imageDark,
+        local.imageDark
+          ? { class: `swatch dark-pair${image && photo === local.imageDark ? ' on' : ''}`, style: `background-image: url("${local.imageDark.preview}")` }
+          : { class: 'swatch dark-pair' },
+        () => pickWallpaper('imageDark'),
+        h('span', { class: 'swatch-badge' }, svg('moon')),
+      );
+    }
 
     mount(body,
       card(t('主题与文字', 'Theme & Typography'), 'theme',
-        control(a, { key: 'theme', label: t('主题', 'Theme'), options: [['auto', t('跟随系统', 'System')], ['light', t('浅色', 'Light')], ['dark', t('深色', 'Dark')]] }, () => { apply(true); keepScroll(renderAppearance); }),
-        control(a, { key: 'ink', label: t('页面字色', 'Text color'), options: [['auto', t('自动', 'Auto')], ['light', t('浅色', 'Light')], ['dark', t('深色', 'Dark')], ['custom', t('自定义', 'Custom')]] }, () => { apply(true); keepScroll(renderAppearance); }),
-        a.ink === 'custom' && h('label', { class: 'row icon-color' }, h('span', { class: 'row-label', text: t('自定义色', 'Color') }), colorInput),
+        control(a, { key: 'theme', label: t('主题', 'Theme'), options: [['auto', t('跟随系统', 'System')], ['light', t('浅色', 'Light')], ['dark', t('深色', 'Dark')]] }, () => {
+          apply(true);
+          const nextShowDarkPair = !!local.image && (a.theme === 'auto' || !!local.imageDark);
+          if (nextShowDarkPair !== showDarkPair) keepScroll(renderAppearance);
+          else syncWallpaperControls();
+        }),
+        control(a, { key: 'ink', label: t('页面字色', 'Text color'), options: [['auto', t('自动', 'Auto')], ['light', t('浅色', 'Light')], ['dark', t('深色', 'Dark')], ['custom', t('自定义', 'Custom')]] }, () => {
+          apply(true);
+          customColorRow.hidden = a.ink !== 'custom';
+        }),
+        customColorRow,
         control(a, { key: 'inkShadow', label: t('文字阴影', 'Text shadow') }, () => apply(true))),
 
       card(t('壁纸', 'Wallpaper'), 'wallpaper',
         h('div', { class: 'swatches' },
-          getPresets().map(([id, name]) => swatch(name, !image && document.documentElement.dataset.wall === id, { dataset: { wall: id } }, () => choose(id))),
-          local.image && swatch(local.image.credit ? t('必应壁纸', 'Bing wallpaper') : t('浅色 / 主壁纸', 'Light / Main wallpaper'), image && photo === local.image,
-            { style: `background-image: url("${local.image.preview}")` }, () => choose('image')),
-          showDarkPair && swatch(local.imageDark ? t('深色模式壁纸（点击更换）', 'Dark wallpaper (click to change)') : t('为深色模式配图', 'Add dark mode wallpaper'), image && photo === local.imageDark,
-            local.imageDark ? { class: `swatch dark-pair${image && photo === local.imageDark ? ' on' : ''}`, style: `background-image: url("${local.imageDark.preview}")` }
-              : { class: 'swatch dark-pair' },
-            () => pickWallpaper('imageDark'),
-            h('span', { class: 'swatch-badge' }, svg('moon'))),
+          presetNodes,
+          mainImgSwatch,
+          darkImgSwatch,
           swatch(t('选择图片', 'Choose image'), false, { text: '＋' }, () => pickWallpaper('image'))),
         (local.image || local.imageDark) && h('div', { class: 'row subtle-row wrap-row' },
           h('span', {
@@ -210,9 +274,9 @@ export function openSettings(initialTab = 'appearance', initialSection = null) {
             class: 'link-btn', text: t('清除深色配图', 'Remove dark'),
             onclick: async () => { await clearDarkImage(); keepScroll(renderAppearance); },
           })),
-        image && control(a, { key: 'dim', label: t('暗化', 'Dim'), min: 0, max: .7, step: .01, format: percent }, apply),
-        image && control(a, { key: 'blur', label: t('模糊', 'Blur'), min: 0, max: 40 }, apply),
-        image && photo?.credit && h('p', { class: 'note', text: photo.credit })),
+        dimRow,
+        blurRow,
+        creditNote),
 
       card(t('必应壁纸', 'Bing Wallpaper'), 'bing',
         control(a, { key: 'bing', label: t('更新方式', 'Mode'), options: [['off', t('关闭', 'Off')], ['manual', t('手动', 'Manual')], ['daily', t('每日自动', 'Daily')]] }, setBing),
@@ -436,11 +500,11 @@ export function openSettings(initialTab = 'appearance', initialSection = null) {
         control(p, { key: 'weatherClick', label: t('点击打开天气详情', 'Open forecast on click') }, notifyPrefs)),
     );
 
+    if (focusSection === 'weather') initialFocusEl = cityInput;
     if (focusSection) {
       requestAnimationFrame(() => {
         const target = body.querySelector(`[data-section="${focusSection}"]`);
         target?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-        if (focusSection === 'weather') cityInput.focus();
       });
     }
   }
@@ -551,10 +615,8 @@ export function openSettings(initialTab = 'appearance', initialSection = null) {
     prepare();
   }
 
-  // ───────── 4. 数据 ─────────
-  async function renderData() {
-    const backups = await listBackups().catch(() => ({}));
-    if (closed || tab !== 'data') return;
+  // ───────── 4. 数据（同步立绘骨架，零旧页残留） ─────────
+  function renderData() {
     const engineNames = {
       default: t('浏览器默认', 'Browser default'),
       google: t('谷歌', 'Google'),
@@ -568,6 +630,7 @@ export function openSettings(initialTab = 'appearance', initialSection = null) {
       daily: t('每日自动：每天连接一次', 'Daily: connects once per day'),
     }[state.appearance.bing];
 
+    const backupRows = h('div', { class: 'stack' });
     mount(body,
       card(t('导入与备份', 'Import & Backup'), 'backup',
         h('div', { class: 'actions' },
@@ -579,18 +642,7 @@ export function openSettings(initialTab = 'appearance', initialSection = null) {
 
       card(t('自动备份', 'Auto Backups'), 'autobackup',
         h('p', { class: 'note', text: t('每天第一次打开且已有内容时自动保存一份，保留最近 7 天。', 'Saves one snapshot per day on first open, keeping the last 7 days.') }),
-        ...Object.keys(backups).sort().reverse().map((day) => h('div', { class: 'row' },
-          h('span', { class: 'row-label grow', text: t(`${day}　${countLinks(backups[day])} 个链接`, `${day}  ·  ${countLinks(backups[day])} links`) }),
-          h('button', {
-            class: 'link-btn',
-            text: t('恢复', 'Restore'),
-            onclick: () => confirm({
-              title: t(`恢复到 ${day}？`, `Restore backup from ${day}?`),
-              note: t('链接、分组、布局与偏好将回到那天保存时的状态。', 'Links, groups, layout, and preferences will revert to that snapshot.'),
-              label: t('恢复', 'Restore'),
-              onConfirm: async () => { await restoreBackupData(backups[day]); dialog.close(); },
-            }),
-          })))),
+        backupRows),
 
       card(t('隐私', 'Privacy'), 'privacy',
         h('p', { class: 'note', text: t(`搜索：当前使用${engineLabel}；搜索历史${isSearchHistoryEnabled() ? '已开启（仅存本机最多 30 条，无痕不记录，不入备份）' : '已关闭'}。`, `Search: ${engineLabel}. History is ${isSearchHistoryEnabled() ? 'on (local only, up to 30 items)' : 'off'}.`) }),
@@ -598,6 +650,22 @@ export function openSettings(initialTab = 'appearance', initialSection = null) {
         h('p', { class: 'note', text: t(`必应壁纸：${bing}。`, `Bing wallpaper: ${bing}.`) }),
         h('p', { class: 'note', text: t('自动图标读取本地缓存；主动查找时仅请求明确授权的网站或 Icon Horse，不带 Cookie。多开链接与便笺完全在本地运行，零额外权限。', 'Auto icons read local browser cache; HD lookup requests only explicitly granted origins without cookies. Stacks and notes run 100% locally.') })),
     );
+
+    listBackups().catch(() => ({})).then((backups) => {
+      if (closed || tab !== 'data') return;
+      mount(backupRows, Object.keys(backups).sort().reverse().map((day) => h('div', { class: 'row' },
+        h('span', { class: 'row-label grow', text: t(`${day}　${countLinks(backups[day])} 个链接`, `${day}  ·  ${countLinks(backups[day])} links`) }),
+        h('button', {
+          class: 'link-btn',
+          text: t('恢复', 'Restore'),
+          onclick: () => confirm({
+            title: t(`恢复到 ${day}？`, `Restore backup from ${day}?`),
+            note: t('链接、分组、布局与偏好将回到那天保存时的状态。', 'Links, groups, layout, and preferences will revert to that snapshot.'),
+            label: t('恢复', 'Restore'),
+            onConfirm: async () => { await restoreBackupData(backups[day]); dialog.close(); },
+          }),
+        }))));
+    });
   }
 
   function renderTab(focusSection = null) {
@@ -621,6 +689,7 @@ export function openSettings(initialTab = 'appearance', initialSection = null) {
   dialog = sheet({
     title: t('设置', 'Settings'),
     body: [nav, body],
+    focusTarget: initialFocusEl,
     actions: [{ label: t('完成', 'Done'), primary: true }],
     onClose: () => {
       closed = true;

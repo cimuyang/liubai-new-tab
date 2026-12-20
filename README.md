@@ -4,7 +4,7 @@
 
 ![](宣传图.png)
 
-[Edge 商店安装](https://microsoftedge.microsoft.com/addons/detail/%E7%95%99%E7%99%BD%E6%A0%87%E7%AD%BE%E9%A1%B5/dnagbmdmkdbnogjjbmpmfonkhkdbkejg) · [English](#english) · [视频教程](https://www.bilibili.com/video/BV1mNWu6PEvJ/?share_source=copy_web&vd_source=891d3d0cfea22ff4b68d6fe8d1bf8acd)
+[Edge 商店安装](https://microsoftedge.microsoft.com/addons/detail/%E7%95%99%E7%99%BD%E6%A0%87%E7%AD%BE%E9%A1%B5/dnagbmdmkdbnogjjbmpmfonkhkdbkejg) · [English](#english)
 
 ## 特点
 
@@ -30,11 +30,11 @@
 | 留白专注 | 双击空白处隐去搜索、链接与分组；再双击或按 `Esc` 恢复 |
 | 调整布局 | 长按空白处，或右键 →「编辑布局」；拖动移动，拖控制点缩放，`Esc` 完成 |
 | 添加链接与多开 | 右键 →「添加链接」，或直接从地址栏拖网址到空白处；点 `+ 多开网址` 或粘贴多行网址即可创建合集 |
-| 管理链接 | 右键图标可编辑、删除、单开或复制全部网址；拖动排序，自动模式下拖到另一图标中心停顿可合并为合集 |
+| 管理链接 | 右键图标可编辑、删除、单开、拆分合集或复制全部网址；拖动排序，自动模式下拖到另一图标中心停顿可合并为合集 |
 | 管理分组 | 双击重命名，拖动排序，右键可打开本组全部；方向键和滚轮切组，`Alt + 1~9` 速开前 9 个图标 |
 | 搜索与计算 | 直接打字或按 `/` 聚焦。先匹配本地链接，支持自定义快捷前缀（如 `gh `、`yt `）与本地算式求值（回车复制） |
 | 留白便笺 | 编辑布局 → 组件 → 开启「便笺」；支持上下左右 8 点自由调宽高，悬停右上角一键复制 |
-| 外观与设置 | 右键 →「设置」，四枚页签统一管理外观壁纸、语言偏好、高清图标与备份数据 |
+| 外观与设置 | 右键 →「设置」或按 `Alt + ,` / `Ctrl + ,`，四枚页签统一管理外观壁纸、语言偏好、高清图标与备份数据 |
 
 ## 隐私
 
@@ -88,11 +88,11 @@ A minimal, local-first, private new tab extension for Microsoft Edge and Chrome.
 | Focus Mode | Double-click blank space to fade search, links, and groups; double-click again or press `Esc` to restore |
 | Edit layout | Long-press blank space or right-click → Edit Layout; drag to move, drag handles to resize, `Esc` to finish |
 | Add links & stacks | Right-click → Add Link, or drag a URL from the address bar onto the page; click `+ Multi-URL` or paste multiple lines |
-| Manage links | Right-click a tile to edit, delete, open one URL, or copy all; drag onto another tile center to merge into a stack |
+| Manage links | Right-click a tile to edit, delete, open one URL, unpack stack, or copy all; drag onto another tile center to merge into a stack |
 | Manage groups | Double-click to rename, drag to reorder, right-click to open all; use arrow keys or scroll wheel to switch, `Alt + 1–9` to quick-launch |
 | Search & math | Just type or press `/`. Matches your links first; supports customizable search shortcuts (e.g. `gh `, `yt `) and local math evaluation |
 | Resizable notes | Edit Layout → Widgets → enable Note; resize freely from all 8 handles, hover top-right to copy |
-| Settings & backup | Right-click → Settings to manage Appearance, Preferences, HD Icons, and JSON Data backups |
+| Settings & backup | Right-click → Settings or press `Alt + ,` / `Ctrl/Cmd + ,` to manage Appearance, Preferences, HD Icons, and JSON Data backups |
 
 ## Privacy
 

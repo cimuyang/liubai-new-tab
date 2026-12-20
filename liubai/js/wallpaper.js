@@ -1,6 +1,7 @@
-// 壁纸引擎：预设壁纸、昼夜配对、本机图片写入与清除、零延迟预览切换与自动文字对比度。原图留在 IndexedDB。
+// 壁纸首屏渲染引擎：预设壁纸、真 <img> 双缓冲零闪切换、主色兜底与缓存命中跳过像素回读。
+// 写入、压缩、清除与升级逻辑抽离至 wallpaper-store.js 按需加载。
 
-import { state, save, local, saveLocal, writeLookCache } from './store.js';
+import { state, local, writeLookCache } from './store.js';
 import { clamp, emit, on } from './dom.js';
 import { contrast, luminance, rgb } from './color.js';
 import { t } from './i18n.js';
@@ -9,8 +10,8 @@ import { transaction } from './db.js';
 const root = document.documentElement;
 const media = matchMedia('(prefers-color-scheme: dark)');
 const PRESET_IDS = ['mist', 'dawn', 'sage', 'lilac', 'plain'];
-const GRID_W = 32;
-const GRID_H = 18;
+export const GRID_W = 32;
+export const GRID_H = 18;
 const INK = luminance(20, 20, 20);
 
 export function getPresets() {
@@ -36,55 +37,55 @@ export const usesImage = () => state.appearance.wallpaper === 'image' && !!activ
 export async function file(mode, run) {
   return (await transaction('liubai', 'files', mode, run)).result;
 }
-const getBlob = (meta) => file('readonly', (store) => store.get(meta?.key || 'wallpaper')).catch(() => null);
+export const getBlob = (meta) => file('readonly', (store) => store.get(meta?.key || 'wallpaper')).catch(() => null);
 
-let imageUrl;
-let imageLoad;
+let imageUrl = null;
+let imageLoad = null;
 let loadedKey = null;
 let imageRevision = 0;
 
-/** 0ms 瞬时切换预览图（供必应壁纸点选后、高清图解码前立即呈现，彻底消除延迟感）。 */
-export function previewWallpaper(url) {
-  if (!url) return;
+function clearHdLayer() {
   const wall = document.getElementById('wall');
   const el = document.getElementById('wall-img');
-  imageRevision++;
   if (imageUrl) URL.revokeObjectURL(imageUrl);
   imageUrl = imageLoad = loadedKey = null;
   wall.classList.remove('hd');
-  el.classList.remove('on');
-  el.style.removeProperty('background-image');
+  if (el) {
+    el.classList.remove('on');
+    el.removeAttribute('src');
+  }
+}
+
+/** 0ms 瞬时切换预览图（供必应壁纸点选后、高清图解码前立即呈现）。 */
+export function previewWallpaper(url) {
+  if (!url) return;
+  imageRevision++;
+  clearHdLayer();
   root.dataset.wall = 'image';
+  root.dataset.blur = state.appearance.blur > 0 ? '1' : '0';
   root.style.setProperty('--wall-preview', `url("${url}")`);
   root.style.setProperty('--dim', state.appearance.dim);
   root.style.setProperty('--blur', `${state.appearance.blur}px`);
 }
 
+/** 真 <img> 双缓冲零闪切换：新图就绪后再原子接管，且延后双帧确认合成后才隐藏 preview。 */
 function showImage(reload, directBlob = null) {
   const wall = document.getElementById('wall');
-  const el = document.getElementById('wall-img');
   const photo = activeImage();
   const wantKey = usesImage() ? (photo.key || 'wallpaper') : null;
 
-  if (reload || (wantKey !== loadedKey && imageUrl)) {
-    imageRevision++;
-    if (imageUrl) URL.revokeObjectURL(imageUrl);
-    imageUrl = imageLoad = loadedKey = null;
-    wall.classList.remove('hd');
-    el.classList.remove('on');
-    el.style.removeProperty('background-image');
-  }
   if (!wantKey) {
-    wall.classList.remove('hd');
-    el.classList.remove('on');
+    imageRevision++;
+    clearHdLayer();
     return;
   }
-  if (imageUrl && loadedKey === wantKey) {
-    el.classList.add('on');
+  if (!reload && imageUrl && loadedKey === wantKey) {
+    const cur = document.getElementById('wall-img');
+    cur?.classList.add('on');
     wall.classList.add('hd');
     return;
   }
-  if (imageLoad && loadedKey === wantKey) return;
+  if (!reload && imageLoad && loadedKey === wantKey) return;
 
   const revision = ++imageRevision;
   loadedKey = wantKey;
@@ -92,34 +93,34 @@ function showImage(reload, directBlob = null) {
     const blob = directBlob || await getBlob(photo);
     if (!blob || revision !== imageRevision) return;
     const url = URL.createObjectURL(blob);
-    const image = new Image();
-    image.src = url;
+    const nextImg = document.createElement('img');
+    nextImg.alt = '';
+    nextImg.decoding = 'async';
+    nextImg.src = url;
     try {
-      await image.decode();
+      await nextImg.decode();
       if (revision !== imageRevision || !usesImage()) { URL.revokeObjectURL(url); return; }
+      const oldImg = document.getElementById('wall-img');
+      const oldUrl = imageUrl;
       imageUrl = url;
-      el.style.backgroundImage = `url("${url}")`;
-      el.classList.add('on');
-      wall.classList.add('hd');
+      nextImg.id = 'wall-img';
+      nextImg.className = 'on';
+      if (oldImg) {
+        oldImg.removeAttribute('id');
+        oldImg.after(nextImg);
+      } else {
+        wall.append(nextImg);
+      }
+      // 等浏览器完成双帧合成后再移除旧层与隐藏预览层，100% 杜绝 1 帧穿帮闪黑
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (oldImg && oldImg.isConnected) oldImg.remove();
+        if (oldUrl) URL.revokeObjectURL(oldUrl);
+        if (revision === imageRevision && usesImage()) wall.classList.add('hd');
+      }));
     } catch {
       URL.revokeObjectURL(url);
     }
   })().finally(() => { if (revision === imageRevision) imageLoad = null; });
-}
-
-export function imageGrid(img) {
-  const canvas = document.createElement('canvas');
-  canvas.width = GRID_W;
-  canvas.height = GRID_H;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, GRID_W, GRID_H);
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(img, 0, 0, GRID_W, GRID_H);
-  const { data } = ctx.getImageData(0, 0, GRID_W, GRID_H);
-  let binary = '';
-  for (let i = 0; i < data.length; i += 4) binary += String.fromCharCode(data[i], data[i + 1], data[i + 2]);
-  return btoa(binary);
 }
 
 let sampledImage;
@@ -143,6 +144,22 @@ function sourceGrid(photo) {
   }
   ctx.putImageData(pixels, 0, 0);
   return gridCanvas = canvas;
+}
+
+function avgFromRgb(photo) {
+  if (photo?.avg) return photo.avg;
+  let bytes = '';
+  try { bytes = photo?.rgb ? atob(photo.rgb) : ''; } catch { return ''; }
+  if (bytes.length !== GRID_W * GRID_H * 3) return '';
+  let r = 0; let g = 0; let b = 0;
+  const n = GRID_W * GRID_H;
+  for (let i = 0; i < n; i++) {
+    r += bytes.charCodeAt(3 * i);
+    g += bytes.charCodeAt(3 * i + 1);
+    b += bytes.charCodeAt(3 * i + 2);
+  }
+  const hex = (v) => Math.round(v / n).toString(16).padStart(2, '0');
+  return `#${hex(r)}${hex(g)}${hex(b)}`;
 }
 
 function inkScores() {
@@ -199,38 +216,73 @@ function inkScores() {
   };
 }
 
-let inkFrame;
+function inkFingerprint() {
+  const a = state.appearance;
+  const photo = usesImage() ? activeImage() : null;
+  const theme = root.dataset.theme || 'light';
+  const layoutKey = ['clock', 'date', 'weather', 'links', 'note', 'tabs']
+    .map((id) => {
+      const b = state.layout[id];
+      return b?.visible ? `${id}:${Math.round(b.x * 50)},${Math.round(b.y * 50)},${Math.round((b.scale || 1) * 10)}` : '';
+    }).join(';');
+  return `${theme}|${a.ink}|${a.inkColor}|${a.inkShadow}|${a.dim}|${a.blur}|${photo?.key || ''}|${layoutKey}`;
+}
+
+let inkFrame = 0;
+let inkDebounce = 0;
 let previousImage;
 let previousTone;
-export function scheduleInk() {
-  if (!state || inkFrame) return;
+let lastInkSig = '';
+
+function computeInk() {
+  const a = state.appearance;
+  const theme = root.dataset.theme || 'light';
+  const sig = inkFingerprint();
+  if (sig === lastInkSig) return;
+  // 若 boot.js 已恢复了完全一致指纹的字色缓存，首帧直接信任，跳过 Canvas 回读
+  const bootInk = window.__LIUBAI_BOOT__?.inkApplied;
+  if (bootInk && bootInk.sig === sig && !lastInkSig) {
+    lastInkSig = sig;
+    return;
+  }
+  lastInkSig = sig;
+
+  const fallback = theme === 'dark' ? 'light' : 'dark';
+  let tone = a.ink === 'auto' ? fallback : a.ink;
+  const photo = activeImage();
+  if (a.ink === 'auto' && usesImage()) {
+    let scores;
+    try { scores = inkScores(); } catch { /* 采样失败时回退界面主题 */ }
+    if (scores) {
+      const diff = scores.light - scores.dark;
+      tone = previousImage === photo && Math.abs(diff) < .12
+        ? previousTone : diff >= 0 ? 'light' : 'dark';
+    }
+    previousImage = photo;
+    previousTone = tone;
+  } else {
+    previousImage = null;
+  }
+  const ink = tone === 'custom' ? a.inkColor : tone === 'light' ? '#ffffff' : '#141414';
+  const lightShadow = a.inkShadow ? '0 1px 2px #0008, 0 0 8px #0003' : 'none';
+  const darkShadow = a.inkShadow ? '0 1px 2px #fff7, 0 0 8px #fff3' : 'none';
+  const shadow = luminance(...rgb(ink)) > .32 ? lightShadow : darkShadow;
+  root.style.setProperty('--page-ink', ink);
+  root.style.setProperty('--ink-shadow', shadow);
+  writeLookCache({ [theme]: { ink, shadow, sig } });
+}
+
+export function scheduleInk(debounced = false) {
+  if (!state) return;
+  if (debounced) {
+    clearTimeout(inkDebounce);
+    inkDebounce = setTimeout(() => scheduleInk(false), 150);
+    return;
+  }
+  if (inkFrame) return;
   inkFrame = requestAnimationFrame(() => {
     inkFrame = 0;
-    const a = state.appearance;
-    const theme = root.dataset.theme || 'light';
-    const fallback = theme === 'dark' ? 'light' : 'dark';
-    let tone = a.ink === 'auto' ? fallback : a.ink;
-    const photo = activeImage();
-    if (a.ink === 'auto' && usesImage()) {
-      let scores;
-      try { scores = inkScores(); } catch { /* 采样失败时回退界面主题 */ }
-      if (scores) {
-        const diff = scores.light - scores.dark;
-        tone = previousImage === photo && Math.abs(diff) < .12
-          ? previousTone : diff >= 0 ? 'light' : 'dark';
-      }
-      previousImage = photo;
-      previousTone = tone;
-    } else {
-      previousImage = null;
-    }
-    const ink = tone === 'custom' ? a.inkColor : tone === 'light' ? '#ffffff' : '#141414';
-    const lightShadow = a.inkShadow ? '0 1px 2px #0008, 0 0 8px #0003' : 'none';
-    const darkShadow = a.inkShadow ? '0 1px 2px #fff7, 0 0 8px #fff3' : 'none';
-    const shadow = luminance(...rgb(ink)) > .32 ? lightShadow : darkShadow;
-    root.style.setProperty('--page-ink', ink);
-    root.style.setProperty('--ink-shadow', shadow);
-    writeLookCache({ [theme]: { ink, shadow } });
+    computeInk();
   });
 }
 
@@ -239,11 +291,19 @@ export function applyAppearance(reload = false, { fast = false, blob = null } = 
   root.dataset.theme = a.theme === 'auto' ? (media.matches ? 'dark' : 'light') : a.theme;
   const photo = activeImage();
   const image = a.wallpaper === 'image' && !!photo?.preview;
+  const blur = image && a.blur > 0 ? a.blur : 0;
   root.dataset.wall = image ? 'image' : PRESET_IDS.includes(a.wallpaper) ? a.wallpaper : 'mist';
-  if (image) root.style.setProperty('--wall-preview', `url("${photo.preview}")`);
-  else root.style.removeProperty('--wall-preview');
+  root.dataset.blur = blur > 0 ? '1' : '0';
+  if (image) {
+    const avg = avgFromRgb(photo);
+    if (avg) root.style.setProperty('--wall-fallback', avg);
+    root.style.setProperty('--wall-preview', `url("${photo.preview}")`);
+  } else {
+    root.style.removeProperty('--wall-preview');
+    root.style.removeProperty('--wall-fallback');
+  }
   root.style.setProperty('--dim', image ? a.dim : 0);
-  root.style.setProperty('--blur', `${image ? a.blur : 0}px`);
+  root.style.setProperty('--blur', `${blur}px`);
   if (!fast) {
     showImage(reload, blob);
     emit('tone');
@@ -252,108 +312,15 @@ export function applyAppearance(reload = false, { fast = false, blob = null } = 
   }
 }
 
-/** 设为壁纸：保存原图至 IndexedDB，仅当写入槽位为当前活动槽位时直传内存 Blob 零延迟解码。 */
-export async function setImage(blob, credit = '', valid = () => true, slot = 'image', { keepWallpaper = false } = {}) {
-  const img = await createImageBitmap(blob).catch(() => {
-    throw new Error(t('无法解码这张图片，请选择其他图片', 'Unable to decode this image. Please choose another.'));
-  });
-  try {
-    const draw = (width, height) => {
-      const canvas = new OffscreenCanvas(Math.max(1, Math.round(width)), Math.max(1, Math.round(height)));
-      const ctx = canvas.getContext('2d');
-      ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      return canvas;
-    };
-    const scale = Math.max(screen.width / img.width, screen.height / img.height) * devicePixelRatio;
-    if (scale < 1) blob = await draw(img.width * scale, img.height * scale).convertToBlob({ type: 'image/jpeg', quality: .9 });
-    const previewScale = Math.min(1, 640 / img.width, 960 / img.height);
-    const small = await draw(img.width * previewScale, img.height * previewScale).convertToBlob({ type: 'image/jpeg', quality: .6 });
-    const preview = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(small);
-    });
-    const key = `wallpaper-${slot}-${crypto.randomUUID()}`;
-    const meta = { key, previewVersion: 2, preview, rgb: imageGrid(img), ratio: img.width / img.height, credit };
-    const work = async () => {
-      if (!valid()) return false;
-      const previous = local[slot]?.key || (slot === 'image' ? 'wallpaper' : null);
-      const otherKey = local[slot === 'image' ? 'imageDark' : 'image']?.key;
-      await file('readwrite', (store) => store.put(blob, key));
-      try {
-        if (!valid()) return false;
-        localStorage.setItem('liubai-device-' + slot, JSON.stringify(meta));
-        local[slot] = meta;
-      } finally {
-        if (local[slot] !== meta) await file('readwrite', (store) => store.delete(key)).catch(() => {});
-      }
-      if (!keepWallpaper) {
-        state.appearance.wallpaper = 'image';
-        save(true);
-      }
-      // 仅当新写入的槽位就是当前活动槽位时直传内存 Blob，防止浅色模式下设置深色配图误盖画面
-      const isCurrentSlot = slot === activeImageSlot();
-      applyAppearance(isCurrentSlot, isCurrentSlot ? { blob } : {});
-      if (previous && previous !== otherKey) {
-        await file('readwrite', (store) => store.delete(previous)).catch(() => {});
-      }
-      return true;
-    };
-    return await (navigator.locks ? navigator.locks.request('liubai-wallpaper', work) : work())
-      .catch(() => { throw new Error(t('无法保存壁纸，请检查本机存储空间后重试', 'Could not save wallpaper. Check available disk space.')); });
-  } finally {
-    img.close();
-  }
+// 写入 / 清除 / 网格编码按需懒加载，保持首屏极轻
+export async function setImage(...args) {
+  return (await import('./wallpaper-store.js')).setImage(...args);
 }
-
-/** 清除指定槽位壁纸并释放 IndexedDB 原图占用。 */
-export async function clearImage(slot = 'image') {
-  const previous = local[slot]?.key;
-  const otherKey = local[slot === 'image' ? 'imageDark' : 'image']?.key;
-  local[slot] = null;
-  saveLocal(slot);
-  if (previous && previous !== otherKey) {
-    await file('readwrite', (store) => store.delete(previous)).catch(() => {});
-  }
-  if (slot === 'image' && !local.imageDark && state.appearance.wallpaper === 'image') {
-    state.appearance.wallpaper = 'mist';
-    save(true);
-  }
-  applyAppearance(true);
+export async function clearImage(...args) {
+  return (await import('./wallpaper-store.js')).clearImage(...args);
 }
-
-export const clearDarkImage = () => clearImage('imageDark');
-
-async function upgradeSlot(slot) {
-  const saved = local[slot];
-  if (!saved) return;
-  let compact = false;
-  try { compact = !!saved.rgb && atob(saved.rgb).length === GRID_W * GRID_H * 3; } catch { compact = false; }
-  if (compact && saved.previewVersion === 2) return;
-  const blob = await getBlob(saved);
-  if (!blob || local[slot] !== saved) return;
-  if (!saved.preview || saved.previewVersion !== 2) {
-    if (local[slot] === saved) await setImage(blob, saved.credit || '', () => local[slot] === saved, slot, { keepWallpaper: true });
-    return;
-  }
-  const img = await createImageBitmap(blob);
-  try {
-    if (local[slot] !== saved) return;
-    local[slot] = {
-      key: saved.key || 'wallpaper',
-      previewVersion: 2,
-      preview: saved.preview,
-      ratio: img.width / img.height,
-      credit: saved.credit || '',
-      rgb: imageGrid(img),
-    };
-    saveLocal(slot);
-    if (state.appearance.wallpaper === 'image') emit('tone');
-  } finally {
-    img.close();
-  }
+export async function clearDarkImage() {
+  return (await import('./wallpaper-store.js')).clearDarkImage();
 }
 
 export function initAppearance() {
@@ -362,7 +329,7 @@ export function initAppearance() {
   on('wallpaper-file', () => applyAppearance(true));
   const upgrade = () => {
     if (state.appearance.wallpaper !== 'image') return;
-    Promise.all([upgradeSlot('image'), upgradeSlot('imageDark')]).catch(() => {});
+    import('./wallpaper-store.js').then((m) => m.upgradeWallpapers()).catch(() => {});
   };
   if (window.requestIdleCallback) requestIdleCallback(upgrade, { timeout: 1500 });
   else setTimeout(upgrade, 100);

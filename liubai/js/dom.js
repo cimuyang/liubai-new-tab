@@ -1,11 +1,39 @@
-// 基础工具：DOM 安全挂载、内置图标、事件总线、指针跟踪、网址与多开编排。
+// 基础工具：DOM 安全挂载、内置图标、事件总线、指针跟踪、按需样式、网址与多开编排。
 
 import { t } from './i18n.js';
 
 export const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
 export const today = () => new Date().toLocaleDateString('sv'); // YYYY-MM-DD
 export const uid = (prefix = 'i') => `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
+export const locked = (name, work) => (navigator.locks ? navigator.locks.request(name, work) : work());
+export const countLinks = (data) => (data?.groups || []).reduce((n, g) => n + (g?.links?.length || 0), 0);
 const segmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;
+
+export function validHttpsTemplate(value) {
+  try {
+    const raw = String(value || '');
+    const u = new URL(raw.replaceAll('{query}', 'test'));
+    return raw.includes('{query}') && u.protocol === 'https:' && !u.username && !u.password;
+  } catch { return false; }
+}
+
+let chromeCssPromise = null;
+/** 按需加载弹窗、菜单、设置中心与编辑模式样式，不阻塞新标签页首帧绘制。 */
+export function ensureChromeCss() {
+  if (chromeCssPromise) return chromeCssPromise;
+  const existing = document.querySelector('link[data-liubai-chrome]');
+  if (existing) return chromeCssPromise = Promise.resolve();
+  chromeCssPromise = new Promise((resolve) => {
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = 'css/chrome.css';
+    link.dataset.liubaiChrome = '1';
+    link.onload = () => resolve();
+    link.onerror = () => resolve();
+    document.head.append(link);
+  });
+  return chromeCssPromise;
+}
 
 export function shortText(value, max = 4) {
   const clean = typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '').trim() : '';
@@ -105,16 +133,29 @@ export function hostOf(url) {
 
 const SAFE_SCHEMES = ['http:', 'https:', 'edge:', 'chrome:', 'file:', 'about:'];
 
-/** 把输入整理成可用网址；不合法或不安全（如 javascript:）时返回 null。 */
+function validBareHost(host) {
+  if (!host) return false;
+  if (/^localhost$/i.test(host)) return true;
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) return ipv4.slice(1, 5).every((n) => Number(n) <= 255);
+  if (!host.includes('.')) return false;
+  const tld = host.split('.').at(-1);
+  return /^(?:[a-z]{2,24}|xn--[a-z0-9-]{2,})$/i.test(tld);
+}
+
+/** 把输入整理成可用网址；不合法、纯普通文本或不安全（如 javascript:）时返回 null。 */
 export function normalizeUrl(input) {
   const text = String(input || '').trim();
-  if (!text) return null;
-  const candidates = /^([a-z][a-z0-9+.-]*:\/\/|(about|edge|chrome):)/i.test(text) ? [text] : [`https://${text}`];
-  if (/^(localhost|127\.|192\.168\.|10\.)/i.test(text)) candidates.unshift(`http://${text}`);
+  if (!text || /\s/.test(text)) return null;
+  const hasScheme = /^([a-z][a-z0-9+.-]*:\/\/|(about|edge|chrome):)/i.test(text);
+  const candidates = hasScheme ? [text] : [`https://${text}`];
+  if (!hasScheme && /^(localhost|127\.|192\.168\.|10\.)/i.test(text)) candidates.unshift(`http://${text}`);
   for (const candidate of candidates) {
     try {
       const url = new URL(candidate);
-      if (SAFE_SCHEMES.includes(url.protocol)) return url.href;
+      if (!SAFE_SCHEMES.includes(url.protocol)) continue;
+      if (!hasScheme && !validBareHost(url.hostname)) continue;
+      return url.href;
     } catch { /* 尝试下一个 */ }
   }
   return null;

@@ -1,7 +1,7 @@
 // 用户设置统一持久化（视觉布局 layout 与功能偏好 prefs 正交分离）。
-// 首帧同步缓存仅保存必要的语言、外观与字色参数，彻底零闪烁。
+// 首帧同步缓存仅保存必要的语言、外观、字色与当前分组图标键，实现零闪烁瞬开。
 
-import { clamp, emit, initials, normalizeUrl, shortText, today, uid } from './dom.js';
+import { clamp, countLinks, emit, initials, locked, normalizeUrl, shortText, today, uid, validHttpsTemplate } from './dom.js';
 import { setLocale, t } from './i18n.js';
 import { transaction } from './db.js';
 import { validSlot } from './link-positions.js';
@@ -103,13 +103,6 @@ function normalizeCity(city) {
     || Math.abs(city.lat) > 90 || Math.abs(city.lon) > 180) return null;
   const en = string(city?.en, 64);
   return { name, ...(en && { en }), lat: Math.round(city.lat * 10) / 10, lon: Math.round(city.lon * 10) / 10 };
-}
-
-function validHttpsTemplate(value) {
-  try {
-    const u = new URL(String(value || '').replaceAll('{query}', 'test'));
-    return value.includes('{query}') && u.protocol === 'https:' && !u.username && !u.password;
-  } catch { return false; }
 }
 
 function normalizeCustomShortcuts(raw) {
@@ -235,7 +228,10 @@ export function normalize(raw) {
 export let state;
 export let recoveryDraft;
 export let initialSearchStore = null;
-export const local = { active: 0, weather: null, image: null, imageDark: null, bingDay: '', bingTry: 0, hinted: false };
+export const local = {
+  active: 0, weather: null, image: null, imageDark: null,
+  bingDay: '', bingTry: 0, hinted: false, focusHinted: false,
+};
 const listeners = [];
 let baseline;
 let timer;
@@ -245,12 +241,36 @@ let pending = false;
 let syncNeeded = false;
 let syncing = false;
 let lastLookSerialized = '';
+let lastIconsSerialized = '';
 
 const readDevice = (key) => { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } };
 const writeDevice = (key, value) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* 首帧缓存可重建 */ } };
 
 export function saveLocal(...keys) {
   for (const key of keys) writeDevice(DEVICE + key, local[key]);
+  if (keys.includes('active')) writeActiveIconsCache();
+}
+
+export function writeActiveIconsCache() {
+  if (!state) return;
+  const group = state.groups[clamp(local.active, 0, Math.max(0, state.groups.length - 1))];
+  const urls = [];
+  const seen = new Set();
+  for (const link of group?.links || []) {
+    if (link.icon) continue;
+    for (const entry of linkUrls(link)) {
+      if (entry.url && !seen.has(entry.url)) {
+        seen.add(entry.url);
+        urls.push(entry.url);
+        if (urls.length >= 36) break;
+      }
+    }
+    if (urls.length >= 36) break;
+  }
+  const serialized = JSON.stringify(urls);
+  if (serialized === lastIconsSerialized) return;
+  lastIconsSerialized = serialized;
+  try { localStorage.setItem(DEVICE + 'activeIcons', serialized); } catch { /* 首帧缓存可重建 */ }
 }
 
 export function writeLookCache(inkPatch) {
@@ -265,7 +285,6 @@ export function writeLookCache(inkPatch) {
 
 const readSettings = async () => (await chrome.storage.local.get(KEY))[KEY];
 const readSearchRaw = async () => (await chrome.storage.local.get(SEARCH_KEY))[SEARCH_KEY];
-const locked = (name, work) => (navigator.locks ? navigator.locks.request(name, work) : work());
 const same = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
 const notify = () => listeners.forEach((fn) => fn());
 
@@ -279,9 +298,13 @@ function adopt(next) {
 }
 
 export async function load() {
+  // 复用 boot.js 已解析的大对象（image / imageDark），避免冷启动重复 JSON.parse
+  const boot = window.__LIUBAI_BOOT__;
   for (const key of Object.keys(local)) {
-    const val = readDevice(DEVICE + key);
-    if (val !== null) local[key] = val;
+    const val = (key === 'image' || key === 'imageDark') && boot && key in boot
+      ? boot[key]
+      : readDevice(DEVICE + key);
+    if (val !== null && val !== undefined) local[key] = val;
   }
   if (!Number.isInteger(local.active)) local.active = 0;
 
@@ -313,7 +336,9 @@ export async function load() {
   state = structuredClone(baseline);
   setLocale(state.prefs.language);
   lastLookSerialized = localStorage.getItem(DEVICE + 'look') || '';
+  lastIconsSerialized = localStorage.getItem(DEVICE + 'activeIcons') || '';
   writeLookCache();
+  writeActiveIconsCache();
   return { loadFailed };
 }
 
@@ -386,6 +411,7 @@ function flush() {
     const recovery = conflict || rebased.conflict ? structuredClone(edits) : null;
     baseline = next;
     writeLookCache();
+    writeActiveIconsCache();
     if (!same(rebased.next, edits)) { adopt(rebased.next); notify(); }
     if (recovery) {
       recoveryDraft = recovery;
@@ -418,6 +444,7 @@ export async function replaceState(input) {
     state = structuredClone(next);
     setLocale(state.prefs.language);
     writeLookCache();
+    writeActiveIconsCache();
   } finally {
     replacing = false;
     if (pending) flush();
@@ -439,6 +466,7 @@ async function syncExternal() {
       baseline = next;
       adopt(structuredClone(next));
       writeLookCache();
+      writeActiveIconsCache();
       notify();
     }
   } catch { /* 下次保存或收到变更时再读 */ }
@@ -466,10 +494,9 @@ addEventListener('visibilitychange', () => { if (document.hidden && pending) flu
 addEventListener('pagehide', flush);
 
 const backupStore = (mode, run) => transaction(BACKUPS, 'days', mode, run);
-const linkCount = (data) => (data?.groups || []).reduce((n, g) => n + (g?.links?.length || 0), 0);
 
 export async function autoBackup() {
-  const count = linkCount(baseline);
+  const count = countLinks(baseline);
   if (!count && !baseline?.note?.trim()) return;
   const day = today();
   await locked(BACKUPS, async () => {
@@ -477,7 +504,7 @@ export async function autoBackup() {
       const existingReq = store.get(day);
       existingReq.onsuccess = () => {
         const existing = existingReq.result;
-        if (!existing || (!linkCount(existing) && count > 0)) store.put(baseline, day);
+        if (!existing || (!countLinks(existing) && count > 0)) store.put(baseline, day);
         const keysReq = store.getAllKeys();
         keysReq.onsuccess = () => {
           for (const key of [...new Set([...keysReq.result, day])].sort().slice(0, -7)) store.delete(key);

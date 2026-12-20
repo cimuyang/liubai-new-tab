@@ -1,14 +1,23 @@
-// 自动图标读浏览器的本地缓存；支持多址合集的 2×2 微拼贴，并对重复 favicon 字节去重。
+// 自动图标：首屏 0ms 同步读取 localStorage 紧凑快照，IndexedDB 后台静默补全，杜绝冷启动字母块闪变。
 
 import { emit, h, mount, hostOf, initials, shortText } from './dom.js';
 import { rgb, textColor } from './color.js';
 import { isMultiLink, linkUrls } from './store.js';
 import { transaction } from './db.js';
-import { describeIcon } from './icon-image.js';
+
+let iconImageMod = null;
+const loadDescribeIcon = async () => (iconImageMod ||= await import('./icon-image.js')).describeIcon;
 
 const FRESH = 14 * 86_400_000;
 const RETRY = 60_000;
 const MAX_ENTRIES = 512;
+const SNAP_KEY = 'liubai-device-iconSnap';
+const SNAP_MAX_BYTES = 450_000;
+const SNAP_ITEM_LIMIT = 14_000;
+const SNAP_EDGE = 96;
+const STARTUP_GUARD_MS = 4000;
+
+const bootT0 = window.__LIUBAI_BOOT__?.t0 ?? performance.now();
 const cache = new Map();
 const defaultIcons = new Map();
 const pending = new Map();
@@ -16,6 +25,17 @@ const queue = [];
 const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('liubai-icons') : null;
 let running = 0;
 let writes = 0;
+let lastSnapSerialized = '';
+
+// 模块加载瞬间同步注入首屏图标快照：即使冷启动 IndexedDB 需要 200ms，首帧也能 0ms 直接命中真图标
+const bootSnap = window.__LIUBAI_BOOT__?.iconSnap;
+if (bootSnap && typeof bootSnap === 'object') {
+  for (const [key, entry] of Object.entries(bootSnap)) {
+    if (entry && typeof entry.data === 'string' && entry.data.startsWith('data:image/')) {
+      cache.set(key, { ...entry, snap: true, t: 0, requested: 0 });
+    }
+  }
+}
 
 const db = (mode, run) => transaction('liubai-icons', 'icons', mode, run, 't');
 
@@ -31,6 +51,11 @@ export function iconKey(value) {
 export function automaticIcon(url) {
   const hit = cache.get(iconKey(url));
   return hit?.data ? hit : null;
+}
+
+export function hasAllCached(links) {
+  const keys = collectKeys(links);
+  return keys.every((key) => !!cache.get(key)?.data);
 }
 
 export const PRESET_COLORS = ['#3960a1', '#296c60', '#8b4a72', '#76512c', '#494d8c', '#3c647e', '#5a6351', '#6e5058'];
@@ -53,7 +78,7 @@ function miniCell(entry) {
     mount(cell, h('span', { text: initials(entry.name, entry.url) }));
   };
   if (hit?.data) {
-    const img = h('img', { src: hit.data, alt: '', decoding: 'async' });
+    const img = h('img', { src: hit.data, alt: '' });
     if (hit.fullBleed) cell.classList.add('full-bleed');
     cell.style.setProperty('--cell-bg', `rgb(${hit.fill})`);
     img.addEventListener('error', showLetter, { once: true });
@@ -95,7 +120,7 @@ export function iconNode(link, cls = 'tile-icon', overrideHit = null) {
   }
 
   if (image || hit?.data) {
-    const img = h('img', { src: image || hit.data, alt: '', decoding: 'async' });
+    const img = h('img', { src: image || hit.data, alt: '' });
     if (image) {
       img.className = link.iconFit === 'contain' ? 'contained' : 'full';
       if (link.iconFill) {
@@ -121,12 +146,29 @@ export function iconNode(link, cls = 'tile-icon', overrideHit = null) {
   return box;
 }
 
-function remember(key, hit) {
-  const previous = automaticIcon(key)?.data;
+function remember(key, hit, { fromCache = false, explicit = false } = {}) {
+  const prev = cache.get(key);
+  const hadImage = !!prev?.data;
+  const nextHasImage = !!hit?.data;
   cache.delete(key);
   cache.set(key, hit);
   if (cache.size > MAX_ENTRIES) cache.delete(cache.keys().next().value);
-  if (automaticIcon(key)?.data !== previous) emit('icon', key);
+
+  if (!nextHasImage) return;
+  if (!hadImage) {
+    emit('icon', key);
+    return;
+  }
+  if (prev.data === hit.data) return;
+  // 快照已被 IndexedDB 完整记录静默接管，画面已清晰，绝不触发 DOM 替换造成闪烁
+  if (fromCache && prev.snap) return;
+  // 启动后短时间内，已有图像的格子仅在清晰度跨越式提升或用户主动查找时才替换
+  if (!explicit && performance.now() - bootT0 < STARTUP_GUARD_MS) {
+    const prevSize = prev.size || 0;
+    const nextSize = hit.size || 0;
+    if (nextSize < Math.max(64, prevSize * 2)) return;
+  }
+  emit('icon', key);
 }
 
 async function readCache(keys) {
@@ -134,7 +176,8 @@ async function readCache(keys) {
   const reads = await db('readonly', (store) => keys.map((key) => store.get(key))).catch(() => null);
   keys.forEach((key, i) => {
     const hit = reads?.[i]?.result;
-    if (hit && !cache.has(key)) remember(key, hit);
+    const cur = cache.get(key);
+    if (hit && (!cur || cur.snap)) remember(key, hit, { fromCache: true });
   });
 }
 
@@ -184,6 +227,7 @@ async function keep(key, icon, source, requested, replace = false) {
   const candidate = icon ? { ...icon, source } : null;
   const record = (old) => ({ ...bestOf(old, candidate, replace), t, requested: Math.max(old?.requested || 0, requested) });
   let result = record(cache.get(key));
+  const explicit = source === 'site' || replace;
   try {
     await db('readwrite', (store) => {
       const request = store.get(key);
@@ -192,17 +236,67 @@ async function keep(key, icon, source, requested, replace = false) {
         store.put(result, key);
       };
     });
-    remember(key, result);
+    remember(key, result, { explicit });
     channel?.postMessage(key);
     if (++writes % 24 === 1) prune();
     return { cached: !!result.data, saved: true, used: result.data === icon?.data };
   } catch {
-    remember(key, result);
+    remember(key, result, { explicit });
     return { cached: !!result.data, saved: false, used: result.data === icon?.data };
   }
 }
 
 export const useSiteIcon = (url, icon) => keep(iconKey(url), icon, 'site', 0, true);
+
+async function shrinkForSnap(dataUrl) {
+  if (dataUrl.length <= SNAP_ITEM_LIMIT) return dataUrl;
+  try {
+    const img = new Image();
+    img.src = dataUrl;
+    await img.decode();
+    const edge = Math.max(img.naturalWidth, img.naturalHeight);
+    const scale = Math.min(1, SNAP_EDGE / Math.max(1, edge));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const webp = canvas.toDataURL('image/webp', .86);
+    const png = canvas.toDataURL('image/png');
+    const compact = webp.startsWith('data:image/webp') && webp.length < png.length ? webp : png;
+    return compact.length < dataUrl.length ? compact : dataUrl;
+  } catch {
+    return dataUrl;
+  }
+}
+
+/** 将当前活动分组的自动图标压缩为紧凑快照写入 localStorage，供下次冷启动 0ms 同步命中。 */
+export async function saveIconSnapshot(links) {
+  const keys = collectKeys(links).slice(0, 36);
+  const snap = {};
+  let bytes = 2;
+  for (const key of keys) {
+    const hit = cache.get(key);
+    if (!hit?.data) continue;
+    const data = await shrinkForSnap(hit.data);
+    const entry = {
+      data,
+      tint: hit.tint,
+      fill: hit.fill,
+      size: hit.size,
+      ...(hit.fullBleed && { fullBleed: true }),
+    };
+    const est = key.length + data.length + 72;
+    if (bytes + est > SNAP_MAX_BYTES) break;
+    snap[key] = entry;
+    bytes += est;
+  }
+  const serialized = JSON.stringify(snap);
+  if (serialized === lastSnapSerialized) return;
+  lastSnapSerialized = serialized;
+  try { localStorage.setItem(SNAP_KEY, serialized); } catch { /* 存储满时静默降级 */ }
+}
 
 async function favicon(page, size) {
   try {
@@ -257,6 +351,7 @@ async function findIcon(key, size, known) {
       available = true;
       if (sameBytes(bytes, blank) || seen.some((prev) => sameBytes(prev, bytes))) continue;
       seen.push(bytes);
+      const describeIcon = await loadDescribeIcon();
       const found = await describeIcon(new Blob([bytes], { type: 'image/png' }), true);
       if (found && iconQuality(found) > iconQuality(best)) best = found;
       if (best?.size >= Math.min(size, 128)) return best;
@@ -290,13 +385,19 @@ function request(key, size, known, priority) {
 }
 
 export function primeIcons(links) {
-  const keys = collectKeys(links).filter((key) => !cache.has(key));
+  const keys = collectKeys(links).filter((key) => {
+    const cur = cache.get(key);
+    return !cur || cur.snap;
+  });
   return readCache(keys.slice(0, MAX_ENTRIES));
 }
 
 export async function refreshIcons(links, { pixels = 64, force = false, revisit = false, knownLinks = links } = {}) {
   const keys = collectKeys(links);
-  await readCache(keys.filter((key) => !cache.has(key)));
+  await readCache(keys.filter((key) => {
+    const cur = cache.get(key);
+    return !cur || cur.snap;
+  }));
   if (!keys.length) return;
   const origins = new Map();
   for (const link of knownLinks) {
@@ -314,7 +415,7 @@ export async function refreshIcons(links, { pixels = 64, force = false, revisit 
   const jobs = [];
   for (const key of keys) {
     const hit = cache.get(key);
-    if (!force && hit) {
+    if (!force && hit && !hit.snap) {
       const sharp = hit.size >= Math.min(size, 128);
       if (hit.source === 'site' && sharp) continue;
       const wait = hit.data && sharp ? FRESH : revisit && !hit.data ? 0 : RETRY;
